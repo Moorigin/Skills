@@ -11,8 +11,10 @@ import unicodedata
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from itertools import groupby
+from operator import attrgetter
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
@@ -100,25 +102,44 @@ def load_payload(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return metadata, rows
 
 
-def normalize_and_aggregate(rows: list[dict[str, Any]]) -> tuple[list[tuple[str, str, str, str, int]], int]:
-    totals: defaultdict[tuple[str, str, str, str], int] = defaultdict(int)
+class SummaryRow(NamedTuple):
+    shop: str
+    style: str
+    skc: str | None
+    color: str
+    size: str
+    quantity: int
+
+
+def normalize_and_aggregate(rows: list[dict[str, Any]]) -> tuple[list[SummaryRow], int]:
+    totals: defaultdict[tuple[str, str, str | None, str, str], int] = defaultdict(int)
     skipped_zero = 0
     for index, row in enumerate(rows, 1):
         customer_name = clean_text(row.get("customer_name"), "customer_name（客户名称）", index)
         style_no = normalize_style_no(row.get("style_no"), index)
+        raw_skc = row.get("skc")
+        if raw_skc is not None and not isinstance(raw_skc, str):
+            raise InputError(f"第 {index} 行的 skc 必须为字符串，请保留完整编码")
+        skc = raw_skc.strip() if raw_skc is not None else None
+        if skc == "":
+            raise InputError(f"第 {index} 行的 skc 为空，请核对原单")
         color = clean_text(row.get("color"), "color", index)
         size = clean_text(row.get("size"), "size", index)
         quantity = parse_quantity(row.get("quantity"), index)
         if quantity == 0:
             skipped_zero += 1
             continue
-        totals[(customer_name, style_no, color, size)] += quantity
+        totals[(customer_name, style_no, skc, color, size)] += quantity
 
     if not totals:
         raise InputError("没有可汇总的正数量明细")
 
-    aggregated = [(*key, quantity) for key, quantity in totals.items()]
-    aggregated.sort(key=lambda row: (natural_key(row[0]), row[0], natural_key(row[1]), row[1], natural_key(row[2]), row[2], size_key(row[3]), row[3]))
+    aggregated = [SummaryRow(*key, quantity) for key, quantity in totals.items()]
+    aggregated.sort(key=lambda r: (
+        natural_key(r.shop), r.shop, natural_key(r.style), r.style,
+        natural_key(r.color), r.color, natural_key(r.skc or ""), r.skc or "",
+        size_key(r.size), r.size,
+    ))
     return aggregated, skipped_zero
 
 
@@ -213,104 +234,38 @@ def unique_source_count(metadata: dict[str, Any]) -> int | None:
 
 
 def grouped_cell_commands(
-    rows: list[tuple[str, str, str, str, int]],
+    rows: list[SummaryRow],
     max_merged_rows: int = 20,
 ) -> list[tuple[Any, ...]]:
-    """Build page-safe row spans for style, style-total, and color cells."""
+    """Limit style spans to printable chunks and restart nested spans within each."""
     commands: list[tuple[Any, ...]] = []
-    style_start = 0
-    style_group_index = 0
 
-    while style_start < len(rows):
-        style_key = rows[style_start][:2]
-        style_end = style_start
-        while style_end + 1 < len(rows) and rows[style_end + 1][:2] == style_key:
-            style_end += 1
+    def span(columns: tuple[int, ...], start: int, stop: int) -> None:
+        if stop - start > 1:
+            for col in columns:
+                commands.append(("SPAN", (col, start), (col, stop - 1)))
 
-        background = (
-            colors.white
-            if style_group_index % 2 == 0
-            else colors.HexColor("#F5F8FB")
-        )
-        commands.append(
-            ("BACKGROUND", (0, style_start + 1), (-1, style_end + 1), background)
-        )
-        commands.append(
-            (
-                "LINEABOVE",
-                (0, style_start + 1),
-                (-1, style_start + 1),
-                0.8,
-                colors.HexColor("#7E96AA"),
-            )
-        )
-
-        color_ranges: list[tuple[int, int]] = []
-        color_start = style_start
-        while color_start <= style_end:
-            color = rows[color_start][2]
-            color_end = color_start
-            while color_end + 1 <= style_end and rows[color_end + 1][2] == color:
-                color_end += 1
-            color_ranges.append((color_start, color_end))
-            color_start = color_end + 1
-
-        style_chunks: list[tuple[int, int]] = []
-        color_chunks: list[tuple[int, int]] = []
-        pending_start: int | None = None
-        pending_end: int | None = None
-        pending_length = 0
-
-        for color_start, color_end in color_ranges:
-            color_length = color_end - color_start + 1
-            if color_length > max_merged_rows:
-                if pending_start is not None and pending_end is not None:
-                    style_chunks.append((pending_start, pending_end))
-                    pending_start = None
-                    pending_end = None
-                    pending_length = 0
-                segment_start = color_start
-                while segment_start <= color_end:
-                    segment_end = min(segment_start + max_merged_rows - 1, color_end)
-                    style_chunks.append((segment_start, segment_end))
-                    color_chunks.append((segment_start, segment_end))
-                    segment_start = segment_end + 1
-                continue
-
-            if pending_start is not None and pending_length + color_length > max_merged_rows:
-                if pending_end is None:
-                    raise AssertionError("pending merged range is incomplete")
-                style_chunks.append((pending_start, pending_end))
-                pending_start = None
-                pending_end = None
-                pending_length = 0
-
-            if pending_start is None:
-                pending_start = color_start
-            pending_end = color_end
-            pending_length += color_length
-            color_chunks.append((color_start, color_end))
-
-        if pending_start is not None and pending_end is not None:
-            style_chunks.append((pending_start, pending_end))
-
-        for chunk_start, chunk_end in style_chunks:
-            if chunk_end > chunk_start:
-                commands.append(
-                    ("SPAN", (1, chunk_start + 1), (1, chunk_end + 1))
-                )
-                commands.append(
-                    ("SPAN", (5, chunk_start + 1), (5, chunk_end + 1))
-                )
-        for chunk_start, chunk_end in color_chunks:
-            if chunk_end > chunk_start:
-                commands.append(
-                    ("SPAN", (2, chunk_start + 1), (2, chunk_end + 1))
-                )
-
-        style_group_index += 1
-        style_start = style_end + 1
-
+    start = 2  # Shop name and column headings precede the detail rows.
+    for index, (_, style_group) in enumerate(groupby(rows, attrgetter("style"))):
+        style_rows = list(style_group)
+        end = start + len(style_rows)
+        background = colors.white if index % 2 == 0 else colors.HexColor("#F5F8FB")
+        commands.extend([
+            ("BACKGROUND", (0, start), (-1, end - 1), background),
+            ("LINEABOVE", (0, start), (-1, start), 0.8, colors.HexColor("#7E96AA")),
+        ])
+        for offset in range(0, len(style_rows), max_merged_rows):
+            chunk = style_rows[offset:offset + max_merged_rows]
+            pos = start + offset
+            span((1, 7), pos, pos + len(chunk))
+            for _, color_group in groupby(chunk, attrgetter("color")):
+                color_rows = list(color_group)
+                span((2,), pos, pos + len(color_rows))
+                for _, skc_group in groupby(color_rows, attrgetter("skc")):
+                    stop = pos + sum(1 for _ in skc_group)
+                    span((3, 6), pos, stop)
+                    pos = stop
+        start = end
     return commands
 
 
@@ -318,7 +273,7 @@ def build_pdf(
     output_path: Path,
     metadata: dict[str, Any],
     input_row_count: int,
-    rows: list[tuple[str, str, str, str, int]],
+    rows: list[SummaryRow],
     skipped_zero: int,
     title_override: str | None,
 ) -> dict[str, Any]:
@@ -334,11 +289,15 @@ def build_pdf(
     else:
         generated_at = clean_text(generated_at, "generated_at", 0)
 
-    total_quantity = sum(row[4] for row in rows)
-    style_count = len({row[1] for row in rows})
+    total_quantity = sum(row.quantity for row in rows)
+    style_count = len({row.style for row in rows})
     style_totals: defaultdict[tuple[str, str], int] = defaultdict(int)
     customer_totals: defaultdict[str, int] = defaultdict(int)
-    for customer_name, style_no, _color, _size, quantity in rows:
+    skc_totals: defaultdict[tuple[str, str], int] = defaultdict(int)
+    skc_count = len({row.skc for row in rows if row.skc is not None})
+    for customer_name, style_no, skc, _color, _size, quantity in rows:
+        if skc is not None:
+            skc_totals[(customer_name, skc)] += quantity
         style_totals[(customer_name, style_no)] += quantity
         customer_totals[customer_name] += quantity
     source_count = unique_source_count(metadata)
@@ -353,7 +312,7 @@ def build_pdf(
         bottomMargin=17 * mm,
         title=title,
         author="Codex",
-        subject="配货单款号、颜色、尺码和数量汇总",
+        subject="配货单款号、SKC、颜色、尺码和数量汇总",
     )
 
     base_styles = getSampleStyleSheet()
@@ -413,13 +372,14 @@ def build_pdf(
     story.append(safe_paragraph(f"生成时间：{generated_at}", meta_style))
     story.append(Spacer(1, 3 * mm))
 
-    labels = ["来源文件", "店铺数", "原始明细", "汇总组合", "款号数", "总数量"]
+    labels = ["来源文件", "店铺数", "原始明细", "汇总组合", "款号数", "SKC 数", "总数量"]
     values = [
         str(source_count) if source_count is not None else "-",
         str(len(customer_totals)),
         str(input_row_count - skipped_zero),
         str(len(rows)),
         str(style_count),
+        str(skc_count),
         str(total_quantity),
     ]
     stats = Table(
@@ -427,7 +387,7 @@ def build_pdf(
             [safe_paragraph(label, label_style) for label in labels],
             [safe_paragraph(value, value_style) for value in values],
         ],
-        colWidths=[(document.width - 12) / 6] * 6,
+        colWidths=[(document.width - 12) / len(labels)] * len(labels),
         hAlign="LEFT",
         rowHeights=[7 * mm, 10 * mm],
     )
@@ -451,43 +411,38 @@ def build_pdf(
     )
     # Repeat the borderless shop label above the column headings on continuation pages.
     table_width = document.width - 12  # SimpleDocTemplate frame has 6 pt padding per side.
-    widths = [table_width * weight / 182 for weight in (12, 47, 39, 27, 25, 32)]
+    widths = [table_width * weight / 504 for weight in (28, 90, 62, 126, 35, 35, 62, 66)]
+    headings = ["序号", "款号", "颜色", "SKC", "尺码", "数量", "店内 SKC 总数", "店内款号总数"]
     for customer_name, customer_total in customer_totals.items():
-        shop_rows = [row for row in rows if row[0] == customer_name]
+        shop_rows = [row for row in rows if row.shop == customer_name]
         table_rows: list[list[Any]] = [
-            [safe_paragraph(f"店铺：{customer_name}", shop_heading_style), "", "", "", "", ""],
-            ["序号", "款号", "颜色", "尺码", "数量", "店内款号总数"],
+            [safe_paragraph(f"店铺：{customer_name}", shop_heading_style)] + [""] * 7,
+            headings,
         ]
-        for index, (_customer, style_no, color, size, quantity) in enumerate(shop_rows, 1):
-            table_rows.append([
-                safe_paragraph(value, centered_cell_style)
-                for value in (index, style_no, color, size, quantity,
-                              style_totals[(customer_name, style_no)])
-            ])
-        table_rows.append(["店铺发货总数", "", "", "", "", str(customer_total)])
+        for index, row in enumerate(shop_rows, 1):
+            skc_total = skc_totals[(customer_name, row.skc)] if row.skc is not None else "—"
+            values = (index, row.style, row.color, row.skc or "未提供", row.size,
+                      row.quantity, skc_total, style_totals[(customer_name, row.style)])
+            table_rows.append([safe_paragraph(value, centered_cell_style) for value in values])
+        table_rows.append(["店铺发货总数"] + [""] * 6 + [str(customer_total)])
         detail_table = LongTable(table_rows, colWidths=widths, repeatRows=2, hAlign="LEFT")
-        # The grouping helper counts one header; shift its row coordinates for the label.
-        group_commands = [
-            (cmd[0], (cmd[1][0], cmd[1][1] + 1),
-             (cmd[2][0], cmd[2][1] + 1), *cmd[3:])
-            for cmd in grouped_cell_commands(shop_rows)
-        ]
+        group_commands = grouped_cell_commands(shop_rows)
         detail_table.setStyle(TableStyle([
             ("FONTNAME", (0, 0), (-1, -1), font_name),
-            ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ("FONTSIZE", (0, 0), (-1, -1), 8.5),
             ("TEXTCOLOR", (0, 1), (-1, 1), colors.white),
             ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#244A6A")),
             ("ALIGN", (0, 1), (-1, -1), "CENTER"),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("GRID", (0, 1), (-1, -1), .4, colors.HexColor("#B8C6D1")),
-            ("LEFTPADDING", (0, 0), (-1, -1), 2 * mm),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 2 * mm),
-            ("TOPPADDING", (0, 0), (-1, -1), 2 * mm),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2 * mm),
+            ("LEFTPADDING", (0, 0), (-1, -1), 1.3 * mm),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 1.3 * mm),
+            ("TOPPADDING", (0, 0), (-1, -1), 1.3 * mm),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1.3 * mm),
             ("SPAN", (0, 0), (-1, 0)),
             ("LEFTPADDING", (0, 0), (-1, 0), 0),
             ("ALIGN", (0, 0), (-1, 0), "LEFT"),
-            ("SPAN", (0, -1), (4, -1)),
+            ("SPAN", (0, -1), (-2, -1)),
             ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E7EEF5")),
             ("LINEABOVE", (0, -1), (-1, -1), .8, colors.HexColor("#244A6A")),
         ] + group_commands))
@@ -511,6 +466,7 @@ def build_pdf(
         "skipped_zero_rows": skipped_zero,
         "aggregated_rows": len(rows),
         "style_count": style_count,
+        "skc_count": skc_count,
         "customer_count": len(customer_totals),
         "customer_totals": dict(customer_totals),
         "total_quantity": total_quantity,
